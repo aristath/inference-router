@@ -1044,6 +1044,9 @@ impl Orchestrator {
             (s.gpu_vram_cap_pct, s.display_gpu_vram_cap_pct)
         };
         let (mut pending, pid, port, vram_reservation) = {
+            // Held deliberately across the probe-and-spawn window below: this is
+            // what makes VRAM admission atomic. Releasing it before the awaits
+            // would let two concurrent loads book the same free headroom.
             let _admit = self.admission.lock().await;
 
             // Refresh VRAM into AppData.
@@ -1308,6 +1311,9 @@ impl Orchestrator {
             return Ok(None);
         }
         let (mut pending, pid, port, vram_reservation) = {
+            // Held deliberately across the probe-and-spawn window below, for the
+            // same reason as do_load: scale-out must not race an initial load
+            // for the same headroom.
             let _admit = self.admission.lock().await;
 
             // Re-check: did an idle instance appear while we waited?

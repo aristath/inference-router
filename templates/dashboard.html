@@ -889,6 +889,34 @@ async function scanModelsFolder() {
     }
 }
 
+/// One "new file" / "missing file" row, built as nodes so no server-supplied
+/// name or path can be interpreted as markup.
+function scanRow(dataAttr, idx, title, path, id, suffix) {
+    const row = document.createElement('label');
+    row.className = 'scan-row';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.dataset[dataAttr] = String(idx);
+    input.checked = true;
+    const main = document.createElement('span');
+    main.className = 'scan-row-main';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'scan-row-title';
+    titleEl.textContent = title;
+    const pathEl = document.createElement('span');
+    pathEl.className = 'scan-row-path';
+    pathEl.title = path;
+    pathEl.textContent = path;
+    const metaEl = document.createElement('span');
+    metaEl.className = 'scan-row-meta';
+    const code = document.createElement('code');
+    code.textContent = id;
+    metaEl.append(code, document.createTextNode(suffix));
+    main.append(titleEl, pathEl, metaEl);
+    row.append(input, main);
+    return row;
+}
+
 function renderModelScan(scan) {
     const state = document.getElementById('model-scan-state');
     const results = document.getElementById('model-scan-results');
@@ -914,17 +942,12 @@ function renderModelScan(scan) {
         section.innerHTML = '<h3>New GGUF files</h3>';
         candidates.forEach((item, idx) => {
             const meta = item.model.gguf_meta || {};
-            const row = document.createElement('label');
-            row.className = 'scan-row';
-            row.innerHTML = `
-                <input type="checkbox" data-scan-add="${idx}" checked>
-                <span class="scan-row-main">
-                    <span class="scan-row-title">${escapeHtmlText(item.model.name || item.model.id)}</span>
-                    <span class="scan-row-path" title="${escapeHtmlText(item.path)}">${escapeHtmlText(item.path)}</span>
-                    <span class="scan-row-meta"><code>${escapeHtmlText(item.model.id)}</code>${meta.quant_label ? ' · ' + escapeHtmlText(meta.quant_label) : ''}${meta.max_context ? ' · ' + Number(meta.max_context).toLocaleString() : ''}</span>
-                </span>
-            `;
-            section.appendChild(row);
+            let suffix = '';
+            if (meta.quant_label) suffix += ' · ' + meta.quant_label;
+            if (meta.max_context) suffix += ' · ' + Number(meta.max_context).toLocaleString();
+            section.appendChild(
+                scanRow('scanAdd', idx, item.model.name || item.model.id, item.path, item.model.id, suffix),
+            );
         });
         results.appendChild(section);
     }
@@ -934,17 +957,7 @@ function renderModelScan(scan) {
         section.className = 'scan-section';
         section.innerHTML = '<h3>Configured models with missing files</h3>';
         missing.forEach((item, idx) => {
-            const row = document.createElement('label');
-            row.className = 'scan-row';
-            row.innerHTML = `
-                <input type="checkbox" data-scan-remove="${idx}" checked>
-                <span class="scan-row-main">
-                    <span class="scan-row-title">${escapeHtmlText(item.name || item.id)}</span>
-                    <span class="scan-row-path" title="${escapeHtmlText(item.path)}">${escapeHtmlText(item.path)}</span>
-                    <span class="scan-row-meta"><code>${escapeHtmlText(item.id)}</code></span>
-                </span>
-            `;
-            section.appendChild(row);
+            section.appendChild(scanRow('scanRemove', idx, item.name || item.id, item.path, item.id, ''));
         });
         results.appendChild(section);
     }
@@ -956,8 +969,12 @@ function renderModelScan(scan) {
         const list = document.createElement('div');
         list.className = 'scan-errors';
         list.style.padding = '0.7rem 0.8rem';
-        list.innerHTML = errors.slice(0, 20).map(escapeHtmlText).join('<br>');
-        if (errors.length > 20) list.innerHTML += `<br>… ${errors.length - 20} more`;
+        // Newlines instead of <br>: the messages are arbitrary server text.
+        list.style.whiteSpace = 'pre-line';
+        list.textContent = errors.slice(0, 20).join('\n');
+        if (errors.length > 20) {
+            list.textContent += `\n… ${errors.length - 20} more`;
+        }
         section.appendChild(list);
         results.appendChild(section);
     }
@@ -1032,14 +1049,23 @@ async function openGpuTagsModal(pci) {
     titleEl.textContent = (gpu.vulkan_device || gpu.id) + '  ·  ' + pci;
     const idxKey = { vulkan: 'vulkan_index', cuda: 'cuda_index', rocm: 'rocm_index', sycl: 'sycl_index' };
     const enabled = new Set(gpu.tags || []);
-    optsEl.innerHTML = GPU_BACKENDS.map(b => {
+    optsEl.replaceChildren(...GPU_BACKENDS.map(b => {
         const drivable = gpu[idxKey[b]] !== null && gpu[idxKey[b]] !== undefined;
-        const checked = enabled.has(b) ? 'checked' : '';
-        const dis = drivable ? '' : 'disabled';
-        const cls = drivable ? '' : 'disabled';
-        const note = drivable ? '' : ' <small>(not enumerated)</small>';
-        return `<label class="${cls}"><input type="checkbox" value="${b}" ${checked} ${dis}> ${b}${note}</label>`;
-    }).join('');
+        const label = document.createElement('label');
+        if (!drivable) label.className = 'disabled';
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.value = b;
+        input.checked = enabled.has(b);
+        if (!drivable) input.disabled = true;
+        label.append(input, document.createTextNode(` ${b}`));
+        if (!drivable) {
+            const note = document.createElement('small');
+            note.textContent = '(not enumerated)';
+            label.append(document.createTextNode(' '), note);
+        }
+        return label;
+    }));
 }
 
 async function saveGpuTags() {
@@ -1177,7 +1203,15 @@ async function _loadBrowserDir(dir) {
             listEl.appendChild(item);
         });
     } catch (err) {
-        if (listEl) listEl.innerHTML = `<div style="color:#fca5a5;padding:0.5rem 0.75rem;">Error: ${err}</div>`;
+        if (listEl) {
+            // Plain text: textContent cannot be injected through, whatever the
+            // error message happens to contain.
+            const box = document.createElement('div');
+            box.style.color = '#fca5a5';
+            box.style.padding = '0.5rem 0.75rem';
+            box.textContent = `Error: ${err}`;
+            listEl.replaceChildren(box);
+        }
     }
 }
 
@@ -1741,7 +1775,24 @@ document.addEventListener('click', (e) => {
         const nglHelp = document.getElementById('ngl_help');
         if (ngl) {
             ngl.max = info.n_layers;
-            if (nglHelp) nglHelp.innerHTML = `Number of model layers to offload to the GPU. The model has <strong>${info.n_layers}</strong> layers; <strong>${info.n_layers}</strong> offloads everything. <strong>0</strong> = leave the flag off (default).`;
+            if (nglHelp) {
+                // Built as nodes: the layer count comes from the GGUF header.
+                const layers = String(Number(info.n_layers));
+                const bold = (text) => {
+                    const el = document.createElement('strong');
+                    el.textContent = text;
+                    return el;
+                };
+                nglHelp.replaceChildren(
+                    document.createTextNode('Number of model layers to offload to the GPU. The model has '),
+                    bold(layers),
+                    document.createTextNode(' layers; '),
+                    bold(layers),
+                    document.createTextNode(' offloads everything. '),
+                    bold('0'),
+                    document.createTextNode(' = leave the flag off (default).'),
+                );
+            }
             if (!nglHidden.value) {
                 ngl.value = info.n_layers;
                 nglHidden.value = info.n_layers;
@@ -1873,32 +1924,40 @@ async function refreshPresetList() {
             presets.forEach(p => list.appendChild(renderPresetRow(p)));
         }
     } catch (e) {
-        list.innerHTML = `<div style="color:#fca5a5;">Error: ${e}</div>`;
+        const box = document.createElement('div');
+        box.style.color = '#fca5a5';
+        box.textContent = `Error: ${e}`;
+        list.replaceChildren(box);
     }
 }
 
 function renderPresetRow(p) {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex; gap:0.75rem; align-items:center; padding:0.5rem 0; border-bottom:1px solid #334155;';
-    row.innerHTML = `
-        <div style="flex:1; min-width:0;">
-            <div style="font-weight:600;">${escapeHtmlText(p.name)}</div>
-            <div style="color:#94a3b8; font-size:0.95rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${escapeHtmlText(p.binary)}">
-                <code>${escapeHtmlText(p.id)}</code> · ${escapeHtmlText(p.binary)}
-            </div>
-        </div>
-        <button type="button" class="btn btn-secondary btn-sm">Edit</button>
-        <button type="button" class="btn btn-danger btn-sm">Delete</button>
-    `;
-    row.querySelectorAll('button')[0].addEventListener('click', () => openPresetEditor(p));
-    row.querySelectorAll('button')[1].addEventListener('click', () => deletePreset(p.id, p.name));
+    const body = document.createElement('div');
+    body.style.cssText = 'flex:1; min-width:0;';
+    const name = document.createElement('div');
+    name.style.fontWeight = '600';
+    name.textContent = p.name;
+    const detail = document.createElement('div');
+    detail.style.cssText = 'color:#94a3b8; font-size:0.95rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;';
+    detail.title = p.binary;
+    const code = document.createElement('code');
+    code.textContent = p.id;
+    detail.append(code, document.createTextNode(` · ${p.binary}`));
+    body.append(name, detail);
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'btn btn-secondary btn-sm';
+    edit.textContent = 'Edit';
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn btn-danger btn-sm';
+    del.textContent = 'Delete';
+    edit.addEventListener('click', () => openPresetEditor(p));
+    del.addEventListener('click', () => deletePreset(p.id, p.name));
+    row.append(body, edit, del);
     return row;
-}
-
-function escapeHtmlText(s) {
-    return String(s ?? '').replace(/[&<>"']/g, c => (
-        {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]
-    ));
 }
 
 function openPresetEditor(existing) {
@@ -2240,30 +2299,67 @@ async function refreshAliasList() {
             aliases.forEach(a => list.appendChild(renderAliasRow(a)));
         }
     } catch (e) {
-        list.innerHTML = `<div style="color:#fca5a5;">Error: ${e}</div>`;
+        const box = document.createElement('div');
+        box.style.color = '#fca5a5';
+        box.textContent = `Error: ${e}`;
+        list.replaceChildren(box);
     }
 }
 
 function renderAliasRow(a) {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex; gap:0.75rem; align-items:center; padding:0.5rem 0; border-bottom:1px solid #334155;';
-    const targetHtml = a.target
-        ? `<code>${escapeHtmlText(a.target)}</code>`
-        : `<span style="color:#fbbf24; font-style:italic;">unassigned</span>`;
-    row.innerHTML = `
-        <div style="flex:1; min-width:0;">
-            <code class="model-chip profile">${escapeHtmlText(a.alias)}</code>
-            <span style="color:#64748b;">→</span>
-            ${targetHtml}
-            ${a.slots?.length ? `<small style="color:#94a3b8;"> · slots ${a.slots.map(Number).join(', ')}</small>` : ''}
-            ${a.slot != null ? `<small style="color:#94a3b8;"> · slot ${Number(a.slot)}</small>` : ''}
-            ${a.fallback ? `<small style="display:block; color:#94a3b8;">During media → <code>${escapeHtmlText(a.fallback)}</code></small>` : ''}
-        </div>
-        <button type="button" class="btn btn-secondary btn-sm">Edit</button>
-        <button type="button" class="btn btn-danger btn-sm">Delete</button>
-    `;
-    row.querySelectorAll('button')[0].addEventListener('click', () => openAliasEditor(a));
-    row.querySelectorAll('button')[1].addEventListener('click', () => deleteAlias(a.alias));
+    const body = document.createElement('div');
+    body.style.cssText = 'flex:1; min-width:0;';
+    const chip = document.createElement('code');
+    chip.className = 'model-chip profile';
+    chip.textContent = a.alias;
+    const arrow = document.createElement('span');
+    arrow.style.color = '#64748b';
+    arrow.textContent = '→';
+    body.append(chip, arrow);
+    if (a.target) {
+        const code = document.createElement('code');
+        code.textContent = a.target;
+        body.appendChild(code);
+    } else {
+        const unassigned = document.createElement('span');
+        unassigned.style.cssText = 'color:#fbbf24; font-style:italic;';
+        unassigned.textContent = 'unassigned';
+        body.appendChild(unassigned);
+    }
+    const small = (text, block) => {
+        const el = document.createElement('small');
+        el.style.color = '#94a3b8';
+        if (block) el.style.display = 'block';
+        el.textContent = text;
+        return el;
+    };
+    if (a.slots?.length) {
+        body.appendChild(small(` · slots ${a.slots.map(Number).join(', ')}`));
+    }
+    if (a.slot != null) {
+        body.appendChild(small(` · slot ${Number(a.slot)}`));
+    }
+    if (a.fallback) {
+        const during = document.createElement('small');
+        during.style.cssText = 'display:block; color:#94a3b8;';
+        const fallbackCode = document.createElement('code');
+        fallbackCode.textContent = a.fallback;
+        during.append(document.createTextNode('During media → '), fallbackCode);
+        body.appendChild(during);
+    }
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'btn btn-secondary btn-sm';
+    edit.textContent = 'Edit';
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn btn-danger btn-sm';
+    del.textContent = 'Delete';
+    edit.addEventListener('click', () => openAliasEditor(a));
+    del.addEventListener('click', () => deleteAlias(a.alias));
+    row.append(body, edit, del);
     return row;
 }
 
@@ -2471,7 +2567,8 @@ async function saveAliasExposure(checked) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(settings),
         });
-        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+        const payload = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(payload.error || r.statusText);
         if (typeof _currentAppSettings === 'object' && _currentAppSettings) {
             _currentAppSettings.model_exposure = settings.model_exposure;
         }
