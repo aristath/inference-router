@@ -193,7 +193,9 @@ pub async fn count_tokens(
     let mut body: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
     body.as_object_mut().unwrap().remove("load_model");
     let path = match format {
-        crate::config::WeightsFormat::Gguf => "/v1/chat/completions/input_tokens",
+        crate::config::WeightsFormat::Gguf | crate::config::WeightsFormat::Radiance => {
+            "/v1/chat/completions/input_tokens"
+        }
         crate::config::WeightsFormat::Safetensors => {
             body["add_generation_prompt"] = json!(true);
             "/tokenize"
@@ -214,7 +216,9 @@ pub async fn count_tokens(
     drop(gpu_permit);
     let Some(tokens) = result.as_ref().and_then(|result| {
         match format {
-            crate::config::WeightsFormat::Gguf => result.get("input_tokens"),
+            crate::config::WeightsFormat::Gguf | crate::config::WeightsFormat::Radiance => {
+                result.get("input_tokens")
+            }
             crate::config::WeightsFormat::Safetensors => result.get("count"),
         }
         .and_then(|v| v.as_u64())

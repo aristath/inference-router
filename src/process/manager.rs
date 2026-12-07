@@ -808,7 +808,7 @@ pub fn build_command_args(
                 args.push(n.to_string());
             }
         }
-        WeightsFormat::Safetensors => {
+        WeightsFormat::Safetensors | WeightsFormat::Radiance => {
             args.push("--model".into());
             args.push(model.model_path.to_string_lossy().into_owned());
             args.push("--port".into());
@@ -882,7 +882,7 @@ fn instance_uses_gpu(model: &ModelConfig, args: &[String]) -> bool {
         return true;
     }
     match model.weights_format {
-        WeightsFormat::Safetensors => !model.cpu_only,
+        WeightsFormat::Safetensors | WeightsFormat::Radiance => !model.cpu_only,
         WeightsFormat::Gguf => gguf_args_use_gpu(args),
     }
 }

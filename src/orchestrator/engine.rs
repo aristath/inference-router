@@ -19,13 +19,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_INSTANCES_PER_MODEL: usize = usize::MAX;
 pub const DEFAULT_VRAM_WAIT_MS: u64 = 300_000;
 const MODEL_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 const MAX_EVENTS: usize = 200;
+/// A scale-out replica whose child exits this quickly after spawn was never
+/// going to serve — a launcher refusing its GPU lease, an unsupported config.
+/// Such a model stops being scaled out until a fresh initial load succeeds,
+/// so an impossible replica is not retried once per request.
+const INSTANT_SCALE_OUT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Shared runtime data — single source of truth for models + gpus + presets.
 #[derive(Default)]
@@ -99,6 +104,9 @@ pub struct Orchestrator {
     pub max_body_bytes: usize,
     pub max_instances_per_model: usize,
     pub vram_wait_timeout: std::time::Duration,
+    /// Models whose most recent scale-out child exited before it could serve.
+    /// Scale-out is skipped for these until an initial load succeeds.
+    scale_out_backoff: Arc<Mutex<HashSet<String>>>,
     events: Arc<Mutex<VecDeque<AppEvent>>>,
 }
 
@@ -242,6 +250,7 @@ impl Orchestrator {
             max_body_bytes,
             max_instances_per_model,
             vram_wait_timeout,
+            scale_out_backoff: Arc::new(Mutex::new(HashSet::new())),
             events: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
@@ -545,6 +554,7 @@ impl Orchestrator {
         {
             return Err(LoadError::IndependentModelRequired(id.into()));
         }
+        self.maintain_replica_pool(id).await;
         Ok(guard)
     }
 
@@ -854,6 +864,7 @@ impl Orchestrator {
     ) -> Result<RequestGuard, LoadError> {
         let mut guard = self.clone().load_admitted(id, permit.clone(), None).await?;
         guard.gpu_permit = permit;
+        self.maintain_replica_pool(id).await;
         Ok(guard)
     }
 
@@ -987,11 +998,6 @@ impl Orchestrator {
         id: &str,
         after_initial_load: bool,
     ) -> Result<Option<RequestGuard>, LoadError> {
-        // A configured warm pool recovers in the background. Serving requests
-        // must never wait for its replacement process to finish starting.
-        if self.settings.lock().await.replica_pools.contains_key(id) {
-            return Ok(self.process_manager.lock().await.acquire_any_instance(id));
-        }
         match self.try_spawn_additional_instance(id, false).await {
             Ok(Some(guard)) => return Ok(Some(guard)),
             Ok(None) => {}
@@ -1260,6 +1266,8 @@ impl Orchestrator {
                     }
                 };
                 self.dirty.store(true, Ordering::Relaxed);
+                // A model that starts cleanly is worth scaling out again.
+                self.scale_out_backoff.lock().await.remove(id);
                 info!(pid, port, model = id, "inference server ready");
                 self.record_event("info", format!("{id} ready on port {port}"))
                     .await;
@@ -1282,28 +1290,33 @@ impl Orchestrator {
         }
     }
 
-    /// Try to spawn an additional instance for the request that triggered
-    /// scale-out. Returns `Ok(None)` when scaling is not currently possible
-    /// (cap reached, no estimate, or insufficient free VRAM) so the caller can
-    /// fall back to an existing busy instance.
+    /// Try to spawn an additional instance for a requested model's pool.
+    /// Returns `Ok(None)` when scaling is not currently possible (cap reached,
+    /// no estimate, or insufficient free VRAM) so inference can use an
+    /// existing instance.
     ///
-    /// Serialized via the admission lock; if an idle instance appears by the
-    /// time admission is acquired, that idle instance is returned instead.
+    /// Serialized via the admission lock. Demand scale-out reuses an idle
+    /// instance that appears while waiting; pool fill forces a new replica.
     async fn try_spawn_additional_instance(
         &self,
         id: &str,
-        warm: bool,
+        force_additional: bool,
     ) -> Result<Option<RequestGuard>, LoadError> {
+        // A replica this hardware could never host: stop asking for it until a
+        // fresh initial load has proven the model can start again.
+        if self.scale_out_backoff.lock().await.contains(id) {
+            return Ok(None);
+        }
         let (mut pending, pid, port, vram_reservation) = {
             let _admit = self.admission.lock().await;
 
             // Re-check: did an idle instance appear while we waited?
-            if !warm {
+            if !force_additional {
                 if let Some(guard) = self.process_manager.lock().await.acquire_idle_instance(id) {
                     return Ok(Some(guard));
                 }
             }
-            let cap = self
+            let configured_cap = self
                 .settings
                 .lock()
                 .await
@@ -1312,7 +1325,25 @@ impl Orchestrator {
                 .copied()
                 .unwrap_or(self.max_instances_per_model)
                 .min(self.max_instances_per_model);
-            if self.process_manager.lock().await.total_instance_count(id) >= cap {
+            // A declared replica width caps this independently of any configured
+            // pool, so a TP-wide model cannot be scaled past its GPU budget.
+            let width_cap = {
+                let data = self.data.lock().await;
+                data.models
+                    .get(id)
+                    .and_then(|m| replica_width_ceiling(m, &data.gpus))
+            };
+            let cap = width_cap.map_or(configured_cap, |w| configured_cap.min(w));
+            let total = self.process_manager.lock().await.total_instance_count(id);
+            if total >= cap {
+                if width_cap.is_some_and(|w| total >= w) {
+                    debug!(
+                        model = id,
+                        replicas = total,
+                        width_cap,
+                        "skipping scale-out: model already runs as many replicas as its replica width allows",
+                    );
+                }
                 return Ok(None);
             }
 
@@ -1437,6 +1468,7 @@ impl Orchestrator {
             (pending, pid, port, vram_reservation)
         };
         // Admission lock dropped; health check runs without blocking other spawns.
+        let health_started = std::time::Instant::now();
 
         match pending.wait_for_health(MODEL_STARTUP_TIMEOUT).await {
             Ok(_) => {
@@ -1473,6 +1505,16 @@ impl Orchestrator {
                     format!("extra {id} instance failed health check: {e}"),
                 )
                 .await;
+                // A launcher that refuses its GPU lease exits at once. Remember
+                // it so the next request does not repeat the same doomed spawn.
+                if health_started.elapsed() <= INSTANT_SCALE_OUT_EXIT {
+                    self.scale_out_backoff.lock().await.insert(id.to_string());
+                    info!(
+                        model = id,
+                        elapsed_ms = health_started.elapsed().as_millis() as u64,
+                        "scale-out replica exited immediately; skipping further scale-outs until this model loads again",
+                    );
+                }
                 Err(LoadError::SpawnFailed(
                     crate::process::manager::SpawnError::HealthCheckFailed(e),
                 ))
@@ -1787,46 +1829,59 @@ impl Orchestrator {
         }
     }
 
-    // ----- reconcile -----
+    // ----- on-demand replica pools -----
 
-    /// Keep explicitly configured replicas warm without delaying inference on
-    /// survivors. Admission, pending-process accounting, and GPU media permits
-    /// remain owned by the existing orchestrator.
-    pub async fn maintain_replica_pools(self: &Arc<Self>) {
-        let pools = self.settings.lock().await.replica_pools.clone();
-        for (id, desired) in pools {
-            if !self.data.lock().await.models.contains_key(&id) {
-                continue;
-            }
-            let pm = self.process_manager.lock().await;
-            let total = pm.total_instance_count(&id);
-            let live = pm.instance_count(&id);
-            if total >= desired.min(self.max_instances_per_model) || total > live {
-                continue;
-            }
-            drop(pm);
-            let Some(permit) = self.gpu_gate.try_inference() else {
-                continue;
-            };
-            let lock = self
-                .load_guards
-                .lock()
-                .await
-                .entry(id.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone();
-            let Ok(lock) = lock.try_lock_owned() else {
-                continue;
-            };
-            let state = self.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _lock = lock;
-                if let Err(error) = state.try_spawn_additional_instance(&id, true).await {
-                    warn!(model = id, %error, "warm replica startup failed; survivors remain available");
-                }
-            });
+    /// After a request selects a model, bring its configured replica pool up
+    /// to size in the background. Idle models are never started by this path.
+    async fn maintain_replica_pool(self: &Arc<Self>, id: &str) {
+        let desired = self.settings.lock().await.replica_pools.get(id).copied();
+        let Some(desired) = desired else { return };
+        if !self.data.lock().await.models.contains_key(id) {
+            return;
         }
+        let pm = self.process_manager.lock().await;
+        let total = pm.total_instance_count(id);
+        let live = pm.instance_count(id);
+        if total >= desired.min(self.max_instances_per_model) || total > live {
+            return;
+        }
+        drop(pm);
+        let Some(permit) = self.gpu_gate.try_inference() else {
+            return;
+        };
+        let lock = self
+            .load_guards
+            .lock()
+            .await
+            .entry(id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let Ok(lock) = lock.try_lock_owned() else {
+            return;
+        };
+        let state = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _lock = lock;
+            loop {
+                let (total, live) = {
+                    let pm = state.process_manager.lock().await;
+                    (pm.total_instance_count(&id), pm.instance_count(&id))
+                };
+                if total >= desired.min(state.max_instances_per_model) || total > live {
+                    break;
+                }
+                match state.try_spawn_additional_instance(&id, true).await {
+                    Ok(Some(guard)) => drop(guard),
+                    Ok(None) => break,
+                    Err(error) => {
+                        warn!(model = id, %error, "on-demand replica startup failed; serving replicas remain available");
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     /// Pick a surviving instance before recycling the failed process. Only
@@ -2600,6 +2655,25 @@ fn apply_fit_selection(
 
 fn scale_out_accepts_placement(fully_on_gpu: bool) -> bool {
     fully_on_gpu
+}
+
+/// Largest number of concurrent replicas the declared `replica_gpus` width
+/// allows on the GPUs eligible to serve this model. Integrated and
+/// display-attached cards are excluded: they are not part of a compute
+/// replica's width, and container launchers such as Radiance lease compute
+/// cards only. At least one replica is always allowed, so an initial load is
+/// never blocked by this. `None` means the model declares no width, which
+/// leaves any configured cap untouched.
+fn replica_width_ceiling(model: &ModelConfig, gpus: &[GpuInfo]) -> Option<usize> {
+    let width = usize::try_from(model.replica_gpus?).unwrap_or(usize::MAX);
+    if width == 0 {
+        return Some(1);
+    }
+    let eligible = gpus
+        .iter()
+        .filter(|gpu| !gpu.integrated && !gpu.display_attached)
+        .count();
+    Some((eligible / width).max(1))
 }
 
 fn fitted_scale_out_safe(

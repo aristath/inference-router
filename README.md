@@ -122,11 +122,12 @@ The port is `8080`, hardcoded in `AppConfig::default()` (see `src/lifecycle.rs`)
 
 ## Configuration
 
-For a persistent replica pool, add `"replica_pools": {"MODEL_ID": 2}` to
-`settings.json`. The existing instance cap still applies. The reconcile loop
-starts missing replicas in the background while healthy instances continue
-serving requests. Launchers must lease disjoint GPU sets and use distinct
-container names; the Qwen host launcher reads these from
+For an on-demand replica pool, add `"replica_pools": {"MODEL_ID": 2}` to
+`settings.json`. A request for that model starts it and brings the pool up to
+the configured size in the background; models with no requests are not started
+by the pool setting. The count caps concurrent instances for that model, and
+the existing global instance cap still applies. Launchers must lease disjoint
+GPU sets and use distinct container names; the Qwen host launcher reads these from
 `/home/aristath/vllm-r9700/qwen38-replicas.json`.
 
 Pool requests prefer the least-busy replica, retaining conversation affinity
@@ -135,7 +136,18 @@ when loads tie so the backend can reuse its prefix cache. The affinity key uses
 specific conversation prefixes, and never stores prompt text. A transport failure before response headers gets one attempt on a
 surviving replica. A response that has already started is not replayed on another
 replica; interrupted streams must be retried by the client. Dead processes are
-removed and their replacements warmed automatically.
+removed, and a later request for that model restores the configured pool size.
+
+Set `"replica_gpus": N` on a model to declare how many GPUs one of its replicas
+occupies. Backends whose tensor-parallel width is fixed by the hardware — a
+Radiance or vLLM server spanning the box — can then never be scaled past
+`eligible GPUs / N`, and the router refuses the extra replica before spawning
+it instead of letting the launcher exit and surfacing as a failed health check.
+Integrated and display-attached cards are not counted, and the first replica is
+always allowed. Leave it unset to declare no width. A scale-out replica whose
+child exits within a few seconds also stops the model from being scaled out
+again until its next successful load, so a replica the hardware can never host
+is not retried once per request.
 
 State files under `~/.config/inference-router/`:
 
@@ -601,3 +613,15 @@ For the shared GPU, size `--ctx-size` for the combined simultaneous workload;
 RAM prompt caching (`cache_ram_mib`) can be combined with
 `--no-cache-idle-slots` to retain warm GPU slots while caching replaced prompts.
 Context checkpoints consume additional RAM outside that prompt-cache budget.
+
+## Radiance containers
+
+Models with `weights_format: "radiance"` use a single `.rad` file. A ROCm binary
+preset can point at a container launcher; the router supplies `--model`, its
+allocated `--port`, and `--max-model-len`. Native settings such as `--tp`,
+`--ngram-placement disk`, `--kv-cache-dtype fp8`, `--default-max-tokens`, and
+`--max-tokens-cap` belong in `extra_args`. Chat token counting uses Radiance's
+`/v1/chat/completions/input_tokens`, preserving messages, tools and template
+options. A configured replica pool starts up to the specified number of
+concurrent servers after a request selects that model; it does not keep idle
+models loaded.

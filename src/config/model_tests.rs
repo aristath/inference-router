@@ -635,3 +635,41 @@ fn igpu_policy_roundtrips_and_rejects_conflicting_placement() {
     m.mtp_tokens = Some(1);
     assert!(m.validate_placement().is_err());
 }
+
+#[test]
+fn radiance_format_roundtrips_and_sizes_a_single_container() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut file, b"RAD container fixture").unwrap();
+    let model = ModelConfig {
+        weights_format: WeightsFormat::Radiance,
+        model_path: file.path().into(),
+        ..ModelConfig::default()
+    };
+    let json = serde_json::to_value(&model).unwrap();
+    assert_eq!(json["weights_format"], "radiance");
+    let decoded: ModelConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.weights_format, WeightsFormat::Radiance);
+    assert_eq!(decoded.file_size_bytes(), 21);
+}
+
+#[test]
+fn replica_gpus_round_trips_and_zero_width_is_rejected() {
+    let mut model = sample();
+    model.replica_gpus = None;
+    let json = serde_json::to_value(&model).unwrap();
+    assert!(
+        json.get("replica_gpus").is_none(),
+        "an undeclared width must stay out of the persisted config"
+    );
+
+    model.replica_gpus = Some(4);
+    let json = serde_json::to_value(&model).unwrap();
+    assert_eq!(json["replica_gpus"], 4);
+    let decoded: ModelConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.replica_gpus, Some(4));
+
+    model.replica_gpus = Some(0);
+    assert!(model.validate_placement().is_err());
+    model.replica_gpus = Some(1);
+    assert!(model.validate_placement().is_ok());
+}

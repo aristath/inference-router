@@ -327,6 +327,12 @@ fn validate_model_path(model: &ModelConfig, errors: &mut Vec<String>) {
                 model.model_path.display()
             ));
         }
+        WeightsFormat::Radiance if !meta.is_file() => {
+            errors.push(format!(
+                "Radiance model path '{}' is not a file",
+                model.model_path.display(),
+            ));
+        }
         WeightsFormat::Safetensors if !meta.is_dir() => {
             errors.push(format!(
                 "safetensors model path '{}' is not a directory",

@@ -189,6 +189,7 @@ pub async fn get_app_state(State(state): State<AppState>) -> impl IntoResponse {
                     weights_format: match m.weights_format {
                         WeightsFormat::Gguf => "gguf",
                         WeightsFormat::Safetensors => "safetensors",
+                        WeightsFormat::Radiance => "radiance",
                     },
                     binary: m.binary.to_string_lossy().into_owned(),
                     model_path: m.model_path.to_string_lossy().into_owned(),

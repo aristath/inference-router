@@ -311,6 +311,15 @@ fn router_for(orchestrator: Arc<Orchestrator>) -> axum::Router {
 
 #[tokio::test]
 async fn token_count_uses_loaded_instance_and_template_without_generation() {
+    token_count_for_format(WeightsFormat::Gguf).await;
+}
+
+#[tokio::test]
+async fn radiance_token_count_uses_native_chat_endpoint_and_preserves_tools() {
+    token_count_for_format(WeightsFormat::Radiance).await;
+}
+
+async fn token_count_for_format(format: WeightsFormat) {
     let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let captured = seen.clone();
     let backend = axum::Router::new()
@@ -336,6 +345,14 @@ async fn token_count_uses_loaded_instance_and_template_without_generation() {
     let upstream = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
     let state = build_proxy_orchestrator(upstream).await;
+    state
+        .data
+        .lock()
+        .await
+        .models
+        .get_mut("fake")
+        .unwrap()
+        .weights_format = format;
     state
         .add_alias(ModelAlias {
             slot: None,

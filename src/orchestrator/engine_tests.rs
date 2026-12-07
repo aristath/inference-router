@@ -78,7 +78,7 @@ fn default_instance_cap_is_vram_limited() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn warm_pool_replaces_a_dead_child_while_survivor_serves_without_waiting() {
+async fn on_demand_replica_pool_starts_after_request_and_repairs_on_next_request() {
     let tmp = tempfile::tempdir().unwrap();
     let binary = tmp.path().join("backend.py");
     fs::write(&binary, "#!/usr/bin/python3\nimport argparse,http.server\np=argparse.ArgumentParser();p.add_argument('--port',type=int);a,_=p.parse_known_args()\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(self):\n  self.send_response(200);self.end_headers();self.wfile.write(b'{}')\n def log_message(self,*a):pass\nhttp.server.HTTPServer(('127.0.0.1',a.port),H).serve_forever()\n").unwrap();
@@ -94,16 +94,16 @@ async fn warm_pool_replaces_a_dead_child_while_survivor_serves_without_waiting()
         .await
         .replica_pools
         .insert("warm".into(), 2);
-    for desired in [1, 2] {
-        o.maintain_replica_pools().await;
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while o.process_manager.lock().await.instance_count("warm") < desired {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
+    assert_eq!(o.process_manager.lock().await.instance_count("warm"), 0);
+    let first_request = o.clone().ensure_loaded("warm").await.unwrap();
+    drop(first_request);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while o.process_manager.lock().await.instance_count("warm") < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     let before = o.process_manager.lock().await.pids_for_model("warm");
     o.recycle_instance(before[0], "test failure").await;
     let survivor = tokio::time::timeout(
@@ -115,7 +115,6 @@ async fn warm_pool_replaces_a_dead_child_while_survivor_serves_without_waiting()
     .unwrap();
     assert_eq!(survivor.pid, before[1]);
     drop(survivor);
-    o.maintain_replica_pools().await;
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while o.process_manager.lock().await.instance_count("warm") < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1548,5 +1547,143 @@ async fn alias_slots_inherit_override_and_follow_the_selected_fallback() {
     assert_eq!(
         o.inference_slots("compaction", "cpu").await,
         Vec::<u32>::new()
+    );
+}
+
+/// A backend that answers `/health` and stays up, so loads succeed.
+#[cfg(unix)]
+fn healthy_backend(tmp: &TempDir) -> PathBuf {
+    let binary = tmp.path().join("healthy-backend.py");
+    fs::write(
+        &binary,
+        "#!/usr/bin/python3\nimport argparse,http.server\np=argparse.ArgumentParser();p.add_argument('--port',type=int);a,_=p.parse_known_args()\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(self):\n  self.send_response(200);self.end_headers();self.wfile.write(b'{}')\n def log_message(self,*a):pass\nhttp.server.HTTPServer(('127.0.0.1',a.port),H).serve_forever()\n",
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    binary
+}
+
+/// Counts every spawn in `counter`, serves health on the first one, and exits
+/// immediately thereafter — what a launcher with no free GPU group does.
+#[cfg(unix)]
+fn once_then_dying_backend(tmp: &TempDir) -> PathBuf {
+    let binary = tmp.path().join("flaky-backend.py");
+    let script = "#!/usr/bin/python3\nimport argparse,http.server,os,sys\np=argparse.ArgumentParser();p.add_argument('--port',type=int);a,_=p.parse_known_args()\nn=0\nif os.path.exists(COUNTERPATH):\n n=int(open(COUNTERPATH).read())\nopen(COUNTERPATH,'w').write(str(n+1))\nif n:\n sys.exit(1)\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(self):\n  self.send_response(200);self.end_headers();self.wfile.write(b'{}')\n def log_message(self,*a):pass\nhttp.server.HTTPServer(('127.0.0.1',a.port),H).serve_forever()\n"
+        .replace("COUNTERPATH", &format!("{:?}", tmp.path().join("spawns")));
+    fs::write(&binary, script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    binary
+}
+
+#[cfg(unix)]
+fn spawn_count(tmp: &TempDir) -> i32 {
+    fs::read_to_string(tmp.path().join("spawns"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn replica_width_ceiling_divides_compute_gpus_only() {
+    let compute: Vec<GpuInfo> = (0..4)
+        .map(|i| gpu(&i.to_string(), &format!("0000:0{i}:00.0"), i))
+        .collect();
+    let mut m = model("tp");
+
+    // No declared width: nothing is inferred, so no cap is imposed.
+    m.replica_gpus = None;
+    assert_eq!(replica_width_ceiling(&m, &compute), None);
+
+    m.replica_gpus = Some(4);
+    assert_eq!(replica_width_ceiling(&m, &compute), Some(1));
+    m.replica_gpus = Some(2);
+    assert_eq!(replica_width_ceiling(&m, &compute), Some(2));
+
+    // Integrated and display-attached cards are not compute replica width.
+    let mut mixed = compute.clone();
+    let mut display = gpu("4", "0000:0d:00.0", 0);
+    display.display_attached = true;
+    mixed.push(display);
+    let mut integrated = gpu("5", "0000:00:02.0", 2);
+    integrated.integrated = true;
+    mixed.push(integrated);
+    m.replica_gpus = Some(2);
+    assert_eq!(replica_width_ceiling(&m, &mixed), Some(2));
+
+    // A width larger than the host still admits the first replica.
+    m.replica_gpus = Some(1024);
+    assert_eq!(replica_width_ceiling(&m, &compute), Some(1));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn declared_replica_width_blocks_a_replica_the_gpus_cannot_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let o = orch(&tmp);
+    let mut m = model("wide");
+    m.binary = healthy_backend(&tmp);
+    m.cpu_only = true;
+    m.weights_format = WeightsFormat::Safetensors;
+    // Wider than any host, so exactly one replica can ever be admitted.
+    m.replica_gpus = Some(1024);
+    o.add_model(m).await.unwrap();
+    o.settings
+        .lock()
+        .await
+        .replica_pools
+        .insert("wide".into(), 2);
+
+    let guard = o.clone().ensure_loaded("wide").await.unwrap();
+    drop(guard);
+    // Give the on-demand pool fill every chance to reach for a second replica.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(o.process_manager.lock().await.instance_count("wide"), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doomed_scale_out_is_not_retried_on_every_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let o = orch(&tmp);
+    let mut m = model("doomed");
+    m.binary = once_then_dying_backend(&tmp);
+    m.cpu_only = true;
+    m.weights_format = WeightsFormat::Safetensors;
+    o.add_model(m).await.unwrap();
+    o.settings
+        .lock()
+        .await
+        .replica_pools
+        .insert("doomed".into(), 2);
+
+    // First request loads; the pool fill then spawns a replica that dies at once.
+    let held = o.clone().ensure_loaded("doomed").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !o.scale_out_backoff.lock().await.contains("doomed") {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The instance is busy, so these requests reach the scale-out path. Without
+    // the backoff each one would repeat the doomed spawn.
+    let before = spawn_count(&tmp);
+    let second = o.clone().ensure_loaded("doomed").await.unwrap();
+    let third = o.clone().ensure_loaded("doomed").await.unwrap();
+    assert_eq!(second.pid, held.pid);
+    assert_eq!(third.pid, held.pid);
+    drop(second);
+    drop(third);
+    drop(held);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(spawn_count(&tmp), before);
+    assert_eq!(
+        o.process_manager
+            .lock()
+            .await
+            .pids_for_model("doomed")
+            .len(),
+        1
     );
 }

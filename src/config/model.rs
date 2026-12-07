@@ -138,6 +138,8 @@ pub enum WeightsFormat {
     #[default]
     Gguf,
     Safetensors,
+    /// Native Radiance .rad container with an OpenAI-compatible server.
+    Radiance,
 }
 
 /// Runtime state of a model.
@@ -392,6 +394,15 @@ pub struct ModelConfig {
     pub no_mmap: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_slots: Option<u32>,
+    /// GPUs one replica of this model occupies. Backends whose tensor-parallel
+    /// width is fixed by the hardware — a Radiance or vLLM server spanning the
+    /// whole box — cannot run more concurrent replicas than there are eligible
+    /// GPUs per replica. Declaring the width lets the router refuse a doomed
+    /// scale-out *before* it spawns, instead of letting the launcher exit and
+    /// surfacing as a failed health check. It never reaches the child argv.
+    /// Unset infers nothing and keeps the previous behaviour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_gpus: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_type_k: Option<CacheType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -528,6 +539,7 @@ impl Default for ModelConfig {
             mlock: false,
             no_mmap: false,
             parallel_slots: None,
+            replica_gpus: None,
             cache_type_k: None,
             cache_type_v: None,
             split_mode: None,
@@ -656,6 +668,11 @@ impl ModelConfig {
                 ));
             }
         }
+        if self.replica_gpus == Some(0) {
+            return Err(ConfigError::InvalidPlacement(
+                "replica_gpus must be at least 1; omit it to declare no replica width".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -675,6 +692,9 @@ impl ModelConfig {
                 })
                 .unwrap_or(0),
             WeightsFormat::Safetensors => dir_size_bytes(&self.model_path),
+            WeightsFormat::Radiance => std::fs::metadata(&self.model_path)
+                .map(|meta| meta.len())
+                .unwrap_or(0),
         }
     }
 

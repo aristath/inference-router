@@ -1029,3 +1029,39 @@ fn context_checkpoints_apply_to_mtp_and_ordinary_generation() {
         assert_eq!(find_flag(&args, "--checkpoint-min-step"), Some("1024"));
     }
 }
+
+#[test]
+fn radiance_launch_preserves_native_flags_and_router_port() {
+    let mut model = gguf_model();
+    model.weights_format = WeightsFormat::Radiance;
+    model.model_path = "/models/flash-next.rad".into();
+    model.context = 400000;
+    model.extra_args = vec![
+        "--ngram-placement".into(),
+        "disk".into(),
+        "--kv-cache-dtype".into(),
+        "fp8".into(),
+        "--default-max-tokens".into(),
+        "167936".into(),
+        "--max-tokens-cap".into(),
+        "167936".into(),
+    ];
+    let args = build_command_args(&model, None, 9123);
+    assert_eq!(
+        last_flag_value(&args, &["--model"]).as_deref(),
+        Some("/models/flash-next.rad")
+    );
+    assert_eq!(last_flag_value(&args, &["--port"]).as_deref(), Some("9123"));
+    assert_eq!(
+        last_flag_value(&args, &["--max-model-len"]).as_deref(),
+        Some("400000")
+    );
+    assert_eq!(
+        last_flag_value(&args, &["--max-tokens-cap"]).as_deref(),
+        Some("167936")
+    );
+    assert!(!args
+        .iter()
+        .any(|arg| ["-m", "-c", "--fit", "--cache-type-k"].contains(&arg.as_str())));
+    assert!(instance_uses_gpu(&model, &args));
+}

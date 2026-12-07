@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    /// Model ids whose healthy replica pools are maintained in the background.
+    /// Maximum number of concurrent instances to create on demand per model.
     pub replica_pools: std::collections::HashMap<String, usize>,
     /// Folder scanned by the dashboard model-discovery action.
     pub models_folder: String,
