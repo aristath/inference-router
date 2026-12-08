@@ -169,6 +169,48 @@ fn intel_vram_table_maps_known_models() {
 }
 
 #[test]
+fn parses_intel_engine_cycles() {
+    let block = "drm-driver:\txe\n\
+            drm-pdev:\t0000:03:00.0\n\
+            drm-client-id:\t27344\n\
+            drm-cycles-rcs:\t0\n\
+            drm-total-cycles-rcs:\t1027575310145\n\
+            drm-cycles-ccs:\t1768591888\n\
+            drm-total-cycles-ccs:\t1027575310145\n";
+    let engines = parse_intel_engine_cycles(block);
+    assert_eq!(engines["rcs"], (0, 1027575310145));
+    assert_eq!(engines["ccs"], (1768591888, 1027575310145));
+}
+
+#[test]
+fn intel_busy_pct_tracks_engine_cycle_deltas() {
+    let cache: RwLock<HashMap<String, IntelBusySample>> = RwLock::new(HashMap::new());
+    let client = |(busy, total): (u64, u64)| {
+        let mut clients: HashMap<u64, IntelClientStats> = HashMap::new();
+        clients.insert(
+            27,
+            IntelClientStats {
+                resident_kib: 1,
+                engines: [("ccs".to_string(), (busy, total))].into_iter().collect(),
+            },
+        );
+        clients
+    };
+    // First refresh only seeds the baseline.
+    assert_eq!(intel_busy_pct(&client((1000, 10_000)), "0000:03:00.0", &cache), 0);
+    // Idle: busy unchanged, elapsed advanced -> 0%.
+    assert_eq!(intel_busy_pct(&client((1000, 20_000)), "0000:03:00.0", &cache), 0);
+    // Half of the elapsed cycles busy -> 50%.
+    assert_eq!(intel_busy_pct(&client((6000, 30_000)), "0000:03:00.0", &cache), 50);
+    // Counter reset (busy went backwards) is skipped, not reported.
+    assert_eq!(intel_busy_pct(&client((10, 40_000)), "0000:03:00.0", &cache), 0);
+    // Fully busy -> 100%, and never more.
+    assert_eq!(intel_busy_pct(&client((40_000, 50_000)), "0000:03:00.0", &cache), 100);
+    // A card we never sampled reports 0 (seeds its own baseline).
+    assert_eq!(intel_busy_pct(&client((1000, 10_000)), "0000:0d:00.0", &cache), 0);
+}
+
+#[test]
 fn reads_pci_hex_id_from_file() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("device");

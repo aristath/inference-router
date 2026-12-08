@@ -134,12 +134,34 @@ impl GpuInfo {
     }
 }
 
+/// Previous per-client xe engine-cycle samples for one card, so the next
+/// refresh can turn the deltas into a busy percentage (see `intel_busy_pct`).
+/// Keyed by PCI bus id; `drm-client-id` keys the clients.
+struct IntelBusySample {
+    clients: HashMap<u64, IntelEngines>,
+}
+
+/// Per-engine xe cycle counters for one DRM client: engine name →
+/// `(busy_cycles, total_cycles)`.
+type IntelEngines = HashMap<String, (u64, u64)>;
+
+/// One xe DRM client's fdinfo accounting: resident VRAM (KiB, the max across
+/// its fds) plus its per-engine cycle counters.
+#[derive(Clone)]
+struct IntelClientStats {
+    resident_kib: u64,
+    engines: IntelEngines,
+}
+
 /// Reads GPU VRAM/topology from sysfs + backend tooling. Holds only the
 /// operator's per-GPU tag overrides (interior-mutable so `refresh` stays `&self`
 /// while the override set can be updated when `gpus.json` changes).
 #[derive(Default)]
 pub struct VRAMTracker {
     tag_overrides: RwLock<HashMap<String, BTreeSet<Backend>>>,
+    /// Last xe per-client engine-cycle sample per Intel card, so the next
+    /// refresh can compute GPU busy% from the busy/total cycle deltas.
+    intel_busy: RwLock<HashMap<String, IntelBusySample>>,
 }
 
 impl VRAMTracker {
@@ -157,7 +179,7 @@ impl VRAMTracker {
     pub fn refresh(&self) -> Vec<GpuInfo> {
         let mut gpus = self.refresh_from("/sys/class/drm");
         append_nvidia_gpus(&mut gpus);
-        append_intel_gpus(&mut gpus);
+        append_intel_gpus(&mut gpus, &self.intel_busy);
         append_vulkan_gpus(&mut gpus);
         attach_rocm_indices(&mut gpus);
         attach_sycl_indices(&mut gpus);
@@ -341,9 +363,12 @@ fn parse_nvidia_smi_line(line: &str) -> Option<GpuInfo> {
 /// from DRM `fdinfo` (`drm-resident-vram0`) summed across processes bound to
 /// the card's PCI — the same source `intel_gpu_top` uses. Deduped against
 /// existing entries by PCI bus id so a card already seen isn't double-counted.
-fn append_intel_gpus(gpus: &mut Vec<GpuInfo>) {
+fn append_intel_gpus(
+    gpus: &mut Vec<GpuInfo>,
+    busy_cache: &RwLock<HashMap<String, IntelBusySample>>,
+) {
     let vulkan = vulkan_devices_by_pci();
-    for mut gpu in intel_xe_gpus("/sys/class/drm", "/proc", vulkan) {
+    for mut gpu in intel_xe_gpus("/sys/class/drm", "/proc", vulkan, busy_cache) {
         if gpu.pci_bus_id.as_deref().is_some_and(|pci| {
             gpus.iter()
                 .any(|existing| existing.pci_bus_id.as_deref() == Some(pci))
@@ -603,6 +628,7 @@ fn intel_xe_gpus(
     drm_root: &str,
     proc_root: &str,
     vulkan: &HashMap<String, VulkanDevice>,
+    busy_cache: &RwLock<HashMap<String, IntelBusySample>>,
 ) -> Vec<GpuInfo> {
     let Ok(entries) = std::fs::read_dir(drm_root) else {
         return Vec::new();
@@ -653,10 +679,16 @@ fn intel_xe_gpus(
             continue;
         };
 
+        let clients = intel_client_stats(proc_root, &pci_bus_id);
+        let used_bytes = clients
+            .values()
+            .map(|s| s.resident_kib)
+            .sum::<u64>()
+            .saturating_mul(1024);
         gpus.push(GpuInfo {
             id: name.trim_start_matches("card").to_string(),
-            used_vram: intel_used_vram_bytes(proc_root, &pci_bus_id),
-            pci_bus_id: Some(pci_bus_id),
+            used_vram: used_bytes,
+            pci_bus_id: Some(pci_bus_id.clone()),
             vulkan_device: None,
             vulkan_index: None,
             cuda_device: None,
@@ -666,7 +698,7 @@ fn intel_xe_gpus(
             tags: BTreeSet::new(),
             integrated: false,
             total_vram,
-            busy_pct: 0,
+            busy_pct: intel_busy_pct(&clients, &pci_bus_id, busy_cache),
             temp_c: read_gpu_junction_temp(&device),
             display_attached: false,
         });
@@ -674,13 +706,98 @@ fn intel_xe_gpus(
     gpus
 }
 
-/// Sum resident VRAM (`drm-resident-vram0`, KiB) across all DRM clients bound
-/// to `pci`, deduped by `drm-client-id` so several fds of one client aren't
-/// counted twice. Returns bytes.
-fn intel_used_vram_bytes(proc_root: &str, pci: &str) -> u64 {
-    let mut by_client: HashMap<u64, u64> = HashMap::new();
-    let Ok(procs) = std::fs::read_dir(proc_root) else {
+/// GPU busy percentage for one `xe` card, from the per-client engine cycle
+/// counters in DRM `fdinfo` — the same source `intel_gpu_top` reads. The xe
+/// driver has no utilization sysfs (amdgpu's `gpu_busy_percent`), its PMU
+/// needs privileges, and `gtidle/idle_residency_ms` does not advance on all
+/// parts; `fdinfo`, which the used-VRAM accounting already depends on, works
+/// unprivileged. Each client reports `drm-cycles-<engine>` (busy cycles) and
+/// `drm-total-cycles-<engine>` (elapsed cycles) per engine; a client's
+/// utilization between two refreshes is the busiest engine's
+/// `Δbusy / Δelapsed`, and the card's busy% is the sum over clients, clamped
+/// to 100. The first refresh after startup only seeds the baseline and
+/// reports 0; a client whose counters wrap or reset is skipped for that round.
+fn intel_busy_pct(
+    clients: &HashMap<u64, IntelClientStats>,
+    pci: &str,
+    busy_cache: &RwLock<HashMap<String, IntelBusySample>>,
+) -> u8 {
+    let Ok(mut guard) = busy_cache.write() else {
         return 0;
+    };
+    let previous = guard.remove(pci);
+    let mut busy_permille: u64 = 0;
+    for (client, current) in clients {
+        let Some(prev_engines) = previous
+            .as_ref()
+            .and_then(|p| p.clients.get(client))
+        else {
+            continue;
+        };
+        let mut client_best: Option<u64> = None;
+        for (engine, (busy, total)) in &current.engines {
+            let Some((prev_busy, prev_total)) = prev_engines.get(engine) else {
+                continue;
+            };
+            if total <= prev_total || busy < prev_busy {
+                continue; // no elapsed time, or a counter reset
+            }
+            let d_busy = busy - prev_busy;
+            let d_total = total - prev_total;
+            let permille = (d_busy.min(d_total) * 1000) / d_total;
+            client_best = Some(client_best.map_or(permille, |b| b.max(permille)));
+        }
+        if let Some(best) = client_best {
+            busy_permille = busy_permille.saturating_add(best);
+        }
+    }
+    guard.insert(
+        pci.to_string(),
+        IntelBusySample {
+            clients: clients
+                .iter()
+                .map(|(client, stats)| (*client, stats.engines.clone()))
+                .collect(),
+        },
+    );
+    (busy_permille.min(1000) / 10) as u8
+}
+
+/// Per-engine xe cycle counters from one DRM `fdinfo` block:
+/// `drm-cycles-<engine>` (busy) and `drm-total-cycles-<engine>` (elapsed).
+/// Several fds of one client report the same counters; the max dedupes.
+fn parse_intel_engine_cycles(content: &str) -> IntelEngines {
+    let mut engines: IntelEngines = HashMap::new();
+    for line in content.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let val = val.trim();
+        let parsed = || {
+            val.split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        if let Some(engine) = key.trim().strip_prefix("drm-cycles-") {
+            let e = engines.entry(engine.to_string()).or_insert((0, 0));
+            e.0 = e.0.max(parsed());
+        } else if let Some(engine) = key.trim().strip_prefix("drm-total-cycles-") {
+            let e = engines.entry(engine.to_string()).or_insert((0, 0));
+            e.1 = e.1.max(parsed());
+        }
+    }
+    engines
+}
+
+/// Per-client fdinfo accounting for the `xe` card at `pci`: resident VRAM
+/// (`drm-resident-vram0`, KiB) and per-engine cycle counters, deduped by
+/// `drm-client-id` so several fds of one client aren't counted twice (the
+/// same values repeat on each fd; the max reconciles them).
+fn intel_client_stats(proc_root: &str, pci: &str) -> HashMap<u64, IntelClientStats> {
+    let mut by_client: HashMap<u64, IntelClientStats> = HashMap::new();
+    let Ok(procs) = std::fs::read_dir(proc_root) else {
+        return by_client;
     };
     for proc in procs.flatten() {
         let Ok(fds) = std::fs::read_dir(proc.path().join("fdinfo")) else {
@@ -690,15 +807,24 @@ fn intel_used_vram_bytes(proc_root: &str, pci: &str) -> u64 {
             let Ok(content) = std::fs::read_to_string(fd.path()) else {
                 continue;
             };
-            if let Some((client, resident_kib)) = parse_intel_fdinfo(&content, pci) {
-                by_client
-                    .entry(client)
-                    .and_modify(|v| *v = (*v).max(resident_kib))
-                    .or_insert(resident_kib);
+            let Some((client, resident_kib)) = parse_intel_fdinfo(&content, pci) else {
+                continue;
+            };
+            let entry = by_client
+                .entry(client)
+                .or_insert(IntelClientStats {
+                    resident_kib: 0,
+                    engines: HashMap::new(),
+                });
+            entry.resident_kib = entry.resident_kib.max(resident_kib);
+            for (engine, (busy, total)) in parse_intel_engine_cycles(&content) {
+                let e = entry.engines.entry(engine).or_insert((0, 0));
+                e.0 = e.0.max(busy);
+                e.1 = e.1.max(total);
             }
         }
     }
-    by_client.values().sum::<u64>().saturating_mul(1024)
+    by_client
 }
 
 /// Parse a DRM `fdinfo` block. Returns `(drm-client-id, drm-resident-vram0
